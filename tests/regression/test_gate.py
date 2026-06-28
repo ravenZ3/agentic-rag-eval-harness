@@ -62,3 +62,44 @@ def test_improvement_not_flagged():
     result = check_regression(run, baseline)
     assert not result.is_regression
     assert result.deltas["ragas/faithfulness"] == pytest.approx(0.10)
+
+
+# --- variance-aware significance (Tier 1, fix 1) ---
+
+def test_drop_within_noise_floor_is_suppressed():
+    # Δ = -0.05 breaches threshold -0.03, but the metric's run-to-run noise is
+    # σ=0.04, so the 2σ band (±0.08) swallows the drop → not a real regression.
+    baseline = {"ragas/faithfulness": 0.90}
+    run = {"ragas/faithfulness": 0.85}
+    result = check_regression(run, baseline, noise={"ragas/faithfulness": 0.04}, z=2.0)
+    assert not result.is_regression
+    assert "ragas/faithfulness" not in result.failed_metrics
+    assert "ragas/faithfulness" in result.suppressed_by_noise
+
+
+def test_drop_exceeds_noise_floor_is_flagged():
+    # Same Δ = -0.05, but σ=0.01 → 2σ band is ±0.02, the drop clears it → real.
+    baseline = {"ragas/faithfulness": 0.90}
+    run = {"ragas/faithfulness": 0.85}
+    result = check_regression(run, baseline, noise={"ragas/faithfulness": 0.01}, z=2.0)
+    assert result.is_regression
+    assert "ragas/faithfulness" in result.failed_metrics
+    assert "ragas/faithfulness" not in result.suppressed_by_noise
+
+
+def test_metric_without_noise_falls_back_to_threshold_only():
+    # noise dict omits this metric → behave exactly as the threshold-only gate.
+    baseline = {"ragas/faithfulness": 0.90}
+    run = {"ragas/faithfulness": 0.85}
+    result = check_regression(run, baseline, noise={"trajectory/goal_completion": 0.5})
+    assert result.is_regression
+    assert "ragas/faithfulness" in result.failed_metrics
+
+
+def test_noise_does_not_rescue_a_drop_within_threshold():
+    # Δ = -0.02 never breaches threshold -0.03; noise is irrelevant, still OK.
+    baseline = {"ragas/faithfulness": 0.90}
+    run = {"ragas/faithfulness": 0.88}
+    result = check_regression(run, baseline, noise={"ragas/faithfulness": 0.0})
+    assert not result.is_regression
+    assert result.suppressed_by_noise == []
