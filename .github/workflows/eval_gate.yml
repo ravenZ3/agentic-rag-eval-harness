@@ -73,21 +73,40 @@ jobs:
           resp = urllib.request.urlopen(f"http://localhost:8000/runs/{run_id}")
           data = json.load(resp)
           result = data.get("result", {})
+          regression = data.get("regression", {})
 
-          GATES = {
-              "ragas/faithfulness": 0.70,
-              "ragas/answer_relevancy": 0.65,
-          }
-          failed = [
-              f"{m}={v:.3f} < floor={floor}"
-              for m, floor in GATES.items()
-              if (v := result.get(m)) is not None and v < floor
-          ]
-          if failed:
-              print("REGRESSION GATE FAILED:")
-              for f in failed: print(f"  {f}")
-              sys.exit(1)
-          print("All gates passed:", result)
+          failed = False
+
+          # Primary gate: baseline diff (aggregate + per-category, variance-aware).
+          if regression.get("has_baseline"):
+              if regression.get("is_regression"):
+                  failed = True
+                  print("REGRESSION GATE FAILED — diff vs baseline:")
+                  agg = regression.get("aggregate", {})
+                  cat = regression.get("by_category", {})
+                  for m in agg.get("failed_metrics", []):
+                      print(f"  aggregate {m}: delta={agg['deltas'].get(m):+.3f}")
+                  for m in cat.get("failed_metrics", []):
+                      print(f"  {m}: delta={cat['deltas'].get(m):+.3f}")
+                  suppressed = agg.get("suppressed_by_noise", []) + cat.get("suppressed_by_noise", [])
+                  if suppressed:
+                      print(f"  (within noise floor, not flagged: {suppressed})")
+              else:
+                  print("Baseline diff: no regression.")
+          else:
+              print("No committed baseline — skipping baseline diff. "
+                    "Run once with set_baseline=true on main to establish one.")
+
+          # Safety net: absolute floors, so a fully broken agent fails even with
+          # no baseline to diff against.
+          FLOORS = {"ragas/faithfulness": 0.70, "ragas/answer_relevancy": 0.65}
+          for m, floor in FLOORS.items():
+              v = result.get(m)
+              if v is not None and v < floor:
+                  failed = True
+                  print(f"FLOOR GATE FAILED: {m}={v:.3f} < {floor}")
+
+          sys.exit(1 if failed else 0)
           PYEOF
         env:
           RUN_ID: ${{ steps.trigger.outputs.run_id }}

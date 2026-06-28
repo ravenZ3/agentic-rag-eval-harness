@@ -68,6 +68,52 @@ def check_regression(
     )
 
 
+def _result_dict(res: RegressionResult) -> dict:
+    return {
+        "failed_metrics": res.failed_metrics,
+        "deltas": res.deltas,
+        "suppressed_by_noise": res.suppressed_by_noise,
+    }
+
+
+def assess_run(
+    metrics: dict[str, float],
+    by_category: dict[str, dict[str, float]] | None,
+    baseline: dict | None,
+    thresholds: dict[str, float] | None = None,
+    z: float = 2.0,
+) -> dict:
+    """Diff a completed run against a stored baseline and return a serializable
+    verdict. This is the single end-to-end entry point the service and CI gate on.
+
+    ``baseline`` is the dict produced by ``regression.baseline.load_baseline``
+    (keys: ``metrics``, ``by_category``, ``noise``), or ``None`` when no baseline
+    exists yet — in which case the run is reported but cannot be a regression
+    (nothing to compare against). The noise floor stored on the baseline drives
+    the variance-aware suppression for both the aggregate and per-category checks.
+    """
+    if not baseline:
+        empty = {"failed_metrics": [], "deltas": {}, "suppressed_by_noise": []}
+        return {
+            "has_baseline": False,
+            "is_regression": False,
+            "aggregate": dict(empty),
+            "by_category": dict(empty),
+        }
+
+    noise = baseline.get("noise") or {}
+    agg = check_regression(metrics, baseline.get("metrics", {}), thresholds, noise, z)
+    cat = check_regression_by_category(
+        by_category or {}, baseline.get("by_category", {}) or {}, thresholds, noise, z
+    )
+    return {
+        "has_baseline": True,
+        "is_regression": agg.is_regression or cat.is_regression,
+        "aggregate": _result_dict(agg),
+        "by_category": _result_dict(cat),
+    }
+
+
 def check_regression_by_category(
     run_by_cat: dict[str, dict[str, float]],
     baseline_by_cat: dict[str, dict[str, float]],

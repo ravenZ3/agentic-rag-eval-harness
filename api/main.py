@@ -29,6 +29,8 @@ class TrajectoryRequest(BaseModel):
 class RunRequest(BaseModel):
     golden_path: str = "dataset/golden_v1.yaml"
     run_name: str | None = None
+    set_baseline: bool = False          # persist this run as the new baseline
+    baseline_path: str = "regression/baseline.json"
 
 
 @app.get("/")
@@ -79,7 +81,14 @@ def start_run(req: RunRequest, background_tasks: BackgroundTasks) -> dict:
     """Async: full eval suite on golden set. Poll /runs/{id} for results."""
     run_id = str(uuid.uuid4())
     _runs[run_id] = {"status": "running", "result": None}
-    background_tasks.add_task(_execute_full_run, run_id, req.golden_path, req.run_name)
+    background_tasks.add_task(
+        _execute_full_run,
+        run_id,
+        req.golden_path,
+        req.run_name,
+        req.set_baseline,
+        req.baseline_path,
+    )
     return {"run_id": run_id, "status": "running"}
 
 
@@ -90,7 +99,13 @@ def get_run(run_id: str) -> dict:
     return _runs[run_id]
 
 
-def _execute_full_run(run_id: str, golden_path: str, run_name: str | None) -> None:
+def _execute_full_run(
+    run_id: str,
+    golden_path: str,
+    run_name: str | None,
+    set_baseline: bool = False,
+    baseline_path: str = "regression/baseline.json",
+) -> None:
     try:
         from dataset.schema import load_golden_set
         from agent.graph import agent
@@ -99,10 +114,12 @@ def _execute_full_run(run_id: str, golden_path: str, run_name: str | None) -> No
         from eval.ragas_track import run_ragas
         from eval.trajectory import score_trajectory
         from eval.judge import judge_trajectory
-        from regression.tracker import log_run, compute_metrics
-        from regression.gate import check_regression
+        from regression.tracker import log_run, compute_metrics, compute_metrics_by_category
+        from regression.gate import assess_run
+        from regression.baseline import load_baseline, save_baseline
 
         golden_items = load_golden_set(golden_path)
+        categories = [item.category.value for item in golden_items]
         answer_records, trajectory_records = [], []
 
         for item in golden_items:
@@ -146,10 +163,27 @@ def _execute_full_run(run_id: str, golden_path: str, run_name: str | None) -> No
         )
 
         run_metrics = compute_metrics(ragas_result, traj_scores, judge_results)
+        run_by_category = compute_metrics_by_category(
+            traj_scores, judge_results, categories, ragas=ragas_result
+        )
+
+        baseline = load_baseline(baseline_path)
+        regression = assess_run(run_metrics, run_by_category, baseline)
+
+        if set_baseline:
+            save_baseline(
+                baseline_path,
+                metrics=run_metrics,
+                by_category=run_by_category,
+                noise=(baseline or {}).get("noise", {}),  # preserve a hand-set noise floor
+            )
+
         _runs[run_id] = {
             "status": "complete",
             "wandb_run_id": wandb_run_id,
             "result": run_metrics,
+            "by_category": run_by_category,
+            "regression": regression,
         }
     except Exception as e:
         _runs[run_id] = {"status": "error", "error": str(e)}

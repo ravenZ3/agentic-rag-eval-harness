@@ -2,6 +2,7 @@ import pytest
 from regression.gate import (
     check_regression,
     check_regression_by_category,
+    assess_run,
     DEFAULT_THRESHOLDS,
 )
 
@@ -154,3 +155,54 @@ def test_per_category_skips_categories_missing_from_baseline():
     result = check_regression_by_category(run, baseline)
     assert not result.is_regression
     assert all("adversarial" not in m for m in result.deltas)
+
+
+# --- assess_run: end-to-end verdict against a stored baseline (Tier 1, fix 2) ---
+
+def test_assess_run_without_baseline_cannot_regress():
+    verdict = assess_run({"ragas/faithfulness": 0.10}, {}, baseline=None)
+    assert verdict["has_baseline"] is False
+    assert verdict["is_regression"] is False
+
+
+def test_assess_run_flags_aggregate_regression():
+    baseline = {"metrics": {"ragas/faithfulness": 0.90}, "by_category": {}, "noise": {}}
+    verdict = assess_run({"ragas/faithfulness": 0.80}, {}, baseline)
+    assert verdict["has_baseline"] is True
+    assert verdict["is_regression"] is True
+    assert "ragas/faithfulness" in verdict["aggregate"]["failed_metrics"]
+
+
+def test_assess_run_flags_category_regression_hidden_in_aggregate():
+    baseline = {
+        "metrics": {"trajectory/tool_selection_correctness": 0.90},
+        "by_category": {
+            "single_hop": {"trajectory/tool_selection_correctness": 0.92},
+            "multi_hop": {"trajectory/tool_selection_correctness": 0.91},
+        },
+        "noise": {},
+    }
+    # Aggregate barely moves (-0.02, within threshold) but multi_hop collapses.
+    run_metrics = {"trajectory/tool_selection_correctness": 0.88}
+    run_by_cat = {
+        "single_hop": {"trajectory/tool_selection_correctness": 0.93},
+        "multi_hop": {"trajectory/tool_selection_correctness": 0.68},
+    }
+    verdict = assess_run(run_metrics, run_by_cat, baseline)
+    assert verdict["aggregate"]["failed_metrics"] == []
+    assert verdict["is_regression"] is True
+    assert (
+        "multi_hop::trajectory/tool_selection_correctness"
+        in verdict["by_category"]["failed_metrics"]
+    )
+
+
+def test_assess_run_honors_noise_floor_from_baseline():
+    baseline = {
+        "metrics": {"ragas/faithfulness": 0.90},
+        "by_category": {},
+        "noise": {"ragas/faithfulness": 0.04},
+    }
+    verdict = assess_run({"ragas/faithfulness": 0.85}, {}, baseline)  # Δ=-0.05 within 2σ
+    assert verdict["is_regression"] is False
+    assert "ragas/faithfulness" in verdict["aggregate"]["suppressed_by_noise"]
