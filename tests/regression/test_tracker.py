@@ -4,7 +4,14 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from eval.contracts import RagasResult, TrajectoryScore, JudgeResult
-from regression.tracker import compute_metrics, log_run, _wandb_available, _mean, _clean
+from regression.tracker import (
+    compute_metrics,
+    compute_metrics_by_category,
+    log_run,
+    _wandb_available,
+    _mean,
+    _clean,
+)
 
 
 def _ragas(faith=0.8, ar=0.7, cp=0.6, cr=0.9):
@@ -75,6 +82,37 @@ def test_compute_metrics_empty_lists_never_raises():
     assert "ragas/faithfulness" in metrics
     assert "trajectory/goal_completion" not in metrics
     assert "judge/safety" not in metrics
+
+
+# --- per-category breakdown (Tier 1, fix 3) ---
+
+def test_compute_metrics_by_category_groups_by_label():
+    traj = [_traj(tool=0.9), _traj(tool=0.4), _traj(tool=0.95)]
+    judge = [_judge(), _judge(), _judge()]
+    cats = ["single_hop", "multi_hop", "single_hop"]
+    by_cat = compute_metrics_by_category(traj, judge, cats)
+    assert set(by_cat.keys()) == {"single_hop", "multi_hop"}
+    assert by_cat["single_hop"]["trajectory/tool_selection_correctness"] == pytest.approx(0.925)
+    assert by_cat["multi_hop"]["trajectory/tool_selection_correctness"] == pytest.approx(0.4)
+
+
+def test_compute_metrics_by_category_includes_ragas_per_item():
+    ragas = RagasResult(
+        faithfulness=0.6, answer_relevancy=0.6, context_precision=0.6, context_recall=0.6,
+        per_item=[{"faithfulness": 0.9}, {"faithfulness": 0.3}],
+    )
+    by_cat = compute_metrics_by_category(
+        [_traj(), _traj()], [_judge(), _judge()], ["single_hop", "multi_hop"], ragas=ragas
+    )
+    assert by_cat["single_hop"]["ragas/faithfulness"] == pytest.approx(0.9)
+    assert by_cat["multi_hop"]["ragas/faithfulness"] == pytest.approx(0.3)
+
+
+def test_compute_metrics_by_category_drops_none_dimensions():
+    # single_hop planning_quality is None — must be stripped, not crash.
+    by_cat = compute_metrics_by_category([_traj(plan=None)], [_judge()], ["single_hop"])
+    assert "trajectory/planning_quality" not in by_cat["single_hop"]
+    assert "trajectory/tool_selection_correctness" in by_cat["single_hop"]
 
 
 def test_wandb_available_offline_mode(monkeypatch):

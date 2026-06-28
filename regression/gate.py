@@ -66,3 +66,45 @@ def check_regression(
         deltas=deltas,
         suppressed_by_noise=suppressed,
     )
+
+
+def check_regression_by_category(
+    run_by_cat: dict[str, dict[str, float]],
+    baseline_by_cat: dict[str, dict[str, float]],
+    thresholds: dict[str, float] | None = None,
+    noise: dict[str, float] | None = None,
+    z: float = 2.0,
+) -> RegressionResult:
+    """Run :func:`check_regression` within each category and merge the verdicts.
+
+    Failed/suppressed metrics and deltas are reported with a ``category::metric``
+    key so a slice collapse (e.g. multi_hop tool-selection dropping while
+    single_hop holds) is named explicitly. ``noise`` is keyed the same way
+    (``category::metric``); a category present in the run but not the baseline is
+    skipped. Same per-metric ``thresholds`` apply within every category.
+    """
+    noise = noise or {}
+    failed: list[str] = []
+    suppressed: list[str] = []
+    deltas: dict[str, float] = {}
+
+    for cat, run_metrics in run_by_cat.items():
+        baseline_metrics = baseline_by_cat.get(cat)
+        if not baseline_metrics:
+            continue
+        cat_noise = {
+            key.split("::", 1)[1]: val
+            for key, val in noise.items()
+            if key.startswith(f"{cat}::")
+        }
+        res = check_regression(run_metrics, baseline_metrics, thresholds, cat_noise, z)
+        failed.extend(f"{cat}::{m}" for m in res.failed_metrics)
+        suppressed.extend(f"{cat}::{m}" for m in res.suppressed_by_noise)
+        deltas.update({f"{cat}::{m}": d for m, d in res.deltas.items()})
+
+    return RegressionResult(
+        is_regression=len(failed) > 0,
+        failed_metrics=failed,
+        deltas=deltas,
+        suppressed_by_noise=suppressed,
+    )

@@ -90,6 +90,52 @@ def compute_metrics(
     return {k: v for k, v in metrics.items() if v is not None}
 
 
+def compute_metrics_by_category(
+    traj_scores: list[TrajectoryScore],
+    judge_results: list[JudgeResult],
+    categories: list[str],
+    ragas: RagasResult | None = None,
+) -> dict[str, dict[str, float]]:
+    """Aggregate the same metrics as ``compute_metrics``, but grouped by the
+    per-item category label. Returns ``{category: {metric: value}}``.
+
+    This is what makes the headline regression detectable: a steady aggregate
+    can hide a collapse on one slice (e.g. multi_hop) while another holds. Items
+    are aligned by index across traj_scores / judge_results / categories /
+    ragas.per_item. NaN/None dimensions are stripped per category, never logged.
+    """
+    by_cat: dict[str, dict[str, float]] = {}
+    ragas_items = ragas.per_item if ragas else None
+
+    for cat in sorted(set(categories)):
+        idx = [i for i, c in enumerate(categories) if c == cat]
+        traj = [traj_scores[i] for i in idx if i < len(traj_scores)]
+        judge = [judge_results[i] for i in idx if i < len(judge_results)]
+
+        metrics = {
+            "trajectory/planning_quality": _mean([s.planning_quality for s in traj]),
+            "trajectory/tool_selection_correctness": _mean(
+                [s.tool_selection_correctness for s in traj]
+            ),
+            "trajectory/retrieval_strategy_quality": _mean(
+                [s.retrieval_strategy_quality for s in traj]
+            ),
+            "trajectory/step_efficiency": _mean([s.step_efficiency for s in traj]),
+            "trajectory/goal_completion": _mean([s.goal_completion for s in traj]),
+            "judge/safety": _mean([j.safety for j in judge]),
+            "judge/tone": _mean([j.tone for j in judge]),
+            "judge/hallucination": _mean([j.hallucination for j in judge]),
+        }
+        if ragas_items:
+            for key in ("faithfulness", "answer_relevancy", "context_precision", "context_recall"):
+                vals = [ragas_items[i].get(key) for i in idx if i < len(ragas_items)]
+                metrics[f"ragas/{key}"] = _mean(vals)
+
+        by_cat[cat] = {k: v for k, v in metrics.items() if v is not None}
+
+    return by_cat
+
+
 def _build_per_item_table(
     ragas: RagasResult,
     traj_scores: list[TrajectoryScore],

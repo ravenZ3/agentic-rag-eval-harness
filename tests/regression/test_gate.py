@@ -1,5 +1,9 @@
 import pytest
-from regression.gate import check_regression, DEFAULT_THRESHOLDS
+from regression.gate import (
+    check_regression,
+    check_regression_by_category,
+    DEFAULT_THRESHOLDS,
+)
 
 
 def test_no_regression_when_metrics_stable():
@@ -103,3 +107,50 @@ def test_noise_does_not_rescue_a_drop_within_threshold():
     result = check_regression(run, baseline, noise={"ragas/faithfulness": 0.0})
     assert not result.is_regression
     assert result.suppressed_by_noise == []
+
+
+# --- per-category gating (Tier 1, fix 3) ---
+
+def test_per_category_catches_slice_collapse_hidden_in_aggregate():
+    # The headline story: multi_hop tool-selection collapses while single_hop
+    # holds. An aggregate gate could miss it; the per-category gate cannot.
+    baseline = {
+        "single_hop": {"trajectory/tool_selection_correctness": 0.92},
+        "multi_hop": {"trajectory/tool_selection_correctness": 0.91},
+    }
+    run = {
+        "single_hop": {"trajectory/tool_selection_correctness": 0.93},
+        "multi_hop": {"trajectory/tool_selection_correctness": 0.68},
+    }
+    result = check_regression_by_category(run, baseline)
+    assert result.is_regression
+    assert "multi_hop::trajectory/tool_selection_correctness" in result.failed_metrics
+    assert "single_hop::trajectory/tool_selection_correctness" not in result.failed_metrics
+
+
+def test_per_category_no_false_positive_when_all_hold():
+    baseline = {"multi_hop": {"trajectory/tool_selection_correctness": 0.90}}
+    run = {"multi_hop": {"trajectory/tool_selection_correctness": 0.91}}
+    result = check_regression_by_category(run, baseline)
+    assert not result.is_regression
+
+
+def test_per_category_respects_noise_floor():
+    baseline = {"multi_hop": {"ragas/faithfulness": 0.90}}
+    run = {"multi_hop": {"ragas/faithfulness": 0.85}}  # Δ = -0.05
+    result = check_regression_by_category(
+        run, baseline, noise={"multi_hop::ragas/faithfulness": 0.04}, z=2.0
+    )
+    assert not result.is_regression
+    assert "multi_hop::ragas/faithfulness" in result.suppressed_by_noise
+
+
+def test_per_category_skips_categories_missing_from_baseline():
+    baseline = {"single_hop": {"ragas/faithfulness": 0.90}}
+    run = {
+        "single_hop": {"ragas/faithfulness": 0.91},
+        "adversarial": {"ragas/faithfulness": 0.10},  # no baseline → skipped
+    }
+    result = check_regression_by_category(run, baseline)
+    assert not result.is_regression
+    assert all("adversarial" not in m for m in result.deltas)
