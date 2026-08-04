@@ -26,13 +26,13 @@ See [Agent tools](#agent-tools) below for the retrieval loop's tool-selection an
 
 The agent has three retrieval tools and picks between them per sub-goal via LLM tool-calling (`agent/nodes.py`, `_llm_with_tools`), not a fixed call:
 
-- **`vector_search`** — dense semantic search (Chroma + sentence-transformers). Best for conceptual, paraphrased questions.
-- **`keyword_search`** — lexical BM25 search over the same corpus (`rank-bm25`). Best when the sub-goal names a specific model, method, or acronym that should match literally.
-- **`hybrid_search`** — both of the above, fused via Reciprocal Rank Fusion (`corpus/vectorstore.py:_reciprocal_rank_fusion`). Best when the sub-goal is ambiguous about whether semantic or exact-term matching will work better. RRF combines by rank, not raw score, since BM25 and cosine-similarity scores aren't on comparable scales.
+- **`vector_search`**: dense semantic search (Chroma + sentence-transformers). Best for conceptual, paraphrased questions.
+- **`keyword_search`**: lexical BM25 search over the same corpus (`rank-bm25`). Best when the sub-goal names a specific model, method, or acronym that should match literally.
+- **`hybrid_search`**: both of the above, fused via Reciprocal Rank Fusion (`corpus/vectorstore.py:_reciprocal_rank_fusion`). Best when the sub-goal is ambiguous about whether semantic or exact-term matching will work better. RRF combines by rank, not raw score, since BM25 and cosine-similarity scores aren't on comparable scales.
 
 `eval/trajectory.py` scores against a `RETRIEVAL_TOOL_NAMES` set rather than a hardcoded tool name, so the trajectory scorer generalizes to any of the three (or a fourth, if added) without code changes.
 
-The golden dataset's `expected_tool` annotations are currently all `vector_search` — the scorer and agent support all three tools, but no golden item exercises `keyword_search` or `hybrid_search` yet, so tool-selection accuracy across them is unit-tested, not yet dataset-verified end to end.
+The golden dataset's `expected_tool` annotations are currently all `vector_search`. The scorer and agent support all three tools, but no golden item exercises `keyword_search` or `hybrid_search` yet, so tool-selection accuracy across them is unit-tested, not yet dataset-verified end to end.
 
 ## Three eval tracks
 
