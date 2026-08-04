@@ -17,7 +17,7 @@ The eval engine only consumes `AnswerRecord` / `TrajectoryRecord` contracts (`ev
 The agent under test (`agent/graph.py`, LangGraph), on Groq `llama-3.1-8b-instant` with sentence-transformers embeddings and LangSmith tracing:
 
 <p align="center">
-  <img src="docs/images/agent-graph.svg" alt="Agent graph" width="500">
+  <img src="docs/images/agent-graph.png" alt="Agent graph" width="500">
 </p>
 
 See [Agent tools](#agent-tools) below for the retrieval loop's tool-selection and retry behavior.
