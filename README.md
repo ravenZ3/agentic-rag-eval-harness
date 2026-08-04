@@ -1,5 +1,7 @@
 # Agentic RAG Evaluation Harness
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An evaluation and regression-gating harness for a LangGraph retrieval agent. It scores answers (RAGAS), scores the agent's trajectory (planning, tool selection, retrieval quality, step efficiency), and runs a cross-family LLM judge (safety, tone, hallucination), then tracks all of it in W&B and blocks PRs on regression.
 
 The core idea: answer-only eval misses failures that only show up in *how* the agent got to the answer. A one-shotted multi-hop question can still produce a faithful-sounding answer; RAGAS won't flag it, but the trajectory scorer will.
@@ -122,3 +124,7 @@ uv run pytest -q
 ```
 
 All eval logic is unit-tested with mocked LLM calls, including the judge's hard-failure path on unparseable JSON.
+
+## License
+
+[MIT](LICENSE)
