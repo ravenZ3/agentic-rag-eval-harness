@@ -1,132 +1,63 @@
 # Agentic RAG Evaluation Harness
 
-A continuous evaluation and observability platform for LangGraph-based AI agents — combining trajectory scoring, a calibrated cross-family LLM judge, a hand-curated adversarial golden dataset, W&B regression tracking, and a CI gate that blocks merges on metric regression.
+An evaluation and regression-gating harness for a LangGraph retrieval agent. It scores answers (RAGAS), scores the agent's trajectory (planning, tool selection, retrieval quality, step efficiency), and runs a cross-family LLM judge (safety, tone, hallucination), then tracks all of it in W&B and blocks PRs on regression.
 
-> **The thesis:** The hard part of eval is not computing metrics — it is making metrics *trustworthy enough to block a deploy on*. Agents raise the bar because the unit being judged is a trajectory: noisier, longer, and harder to ground than a single answer.
-
----
-
-## What makes this different
-
-Most RAG eval projects score:
-
-```
-question → answer
-```
-
-This one scores:
-
-```
-question → trajectory → answer
-```
-
-That means: did the agent *plan correctly*, *choose the right tools*, *retrieve the right things*, and *take an efficient path* — not just did the final answer happen to be faithful.
-
-**The key artifact:**
-
-> "Changing the planner prompt dropped tool-selection accuracy from 91% → 68% on multi-hop questions while RAGAS faithfulness moved by only 0.03 — invisible to answer-only eval. The trajectory scorer caught the collapse and the regression gate blocked the merge."
-
----
+The core idea: answer-only eval misses failures that only show up in *how* the agent got to the answer. A one-shotted multi-hop question can still produce a faithful-sounding answer; RAGAS won't flag it, but the trajectory scorer will.
 
 ## Architecture
 
 ```
-                     ┌──────────────────────────────────────┐
-                     │       GitHub Action (PR gate)         │
-                     │  on: pull_request → POST /run → assert│
-                     └─────────────────┬────────────────────┘
-                                       │
-                 ┌─────────────────────▼──────────────────────┐
-                 │               FastAPI service               │
-                 │  /evaluate  /evaluate-trajectory  /run      │
-                 │  /runs/{id}                                  │
-                 └──────┬──────────────────────────┬──────────┘
-                        │                          │
-          ┌─────────────▼──────────────┐  ┌────────▼───────────────┐
-          │         Eval Engine         │  │   Regression Tracker   │
-          │  Track A: RAGAS             │  │  W&B: metrics, hashes, │
-          │  Track B: Trajectory scorer │→ │  versions, variance    │
-          │  Track C: Groq/Llama judge  │  │  baseline diff + gate  │
-          └─────────────┬──────────────┘  └────────────────────────┘
-                        │ contracts only (never imports agent)
-          ┌─────────────▼──────────────┐
-          │       Golden Dataset        │
-          │  30 items: single_hop       │
-          │  multi_hop, unanswerable,   │
-          │  adversarial                │
-          │  14 with trajectory annots  │
-          └─────────────┬──────────────┘
-                        │
-          ┌─────────────▼──────────────────────────────┐
-          │        LangGraph Agent (under test)          │
-          │  [plan] → [retrieve] → [observe] →          │
-          │  [retrieve…] → [synthesize]                 │
-          │  Groq qwen/qwen3-32b · sentence-transformers  │
-          │  LangSmith tracing from run 1               │
-          └─────────────────────────────────────────────┘
+GitHub Action (PR gate)
+  → POST /run on the FastAPI service
+      → Eval Engine
+          Track A: RAGAS (faithfulness, answer relevancy, context precision/recall)
+          Track B: trajectory scorer (planning, tool selection, retrieval, efficiency)
+          Track C: Gemini judge (safety, tone, hallucination)
+      → Regression Tracker (W&B): diff against baseline, gate on threshold
+  → LangGraph agent under test: plan → retrieve → observe → (retrieve...) → synthesize
+      Groq llama-3.1-8b-instant, sentence-transformers embeddings, LangSmith tracing
 ```
 
-**Decoupling seam:** the eval engine consumes `AnswerRecord` and `TrajectoryRecord` contracts — it never imports `agent/`. The same harness can grade a different agent later.
-
----
+The eval engine only consumes `AnswerRecord` / `TrajectoryRecord` contracts (`eval/contracts.py`). It never imports `agent/`, so it could grade a different agent without changes.
 
 ## Three eval tracks
 
-### Track A — RAGAS (answer-level)
-Faithfulness, answer relevancy, context precision, context recall. The load-bearing quantitative baseline and a primary CI gate. Answers: *is the answer grounded and relevant?*
+**Track A: RAGAS (answer-level).** Faithfulness, answer relevancy, context precision, context recall. Answers: is the answer grounded and relevant to the question?
 
-### Track B — Trajectory scorer (agent-level)
-Scores the *path*, not just the destination. Five dimensions that emerge directly from a retrieve-only agent:
+**Track B: trajectory scorer (agent-level).** Scores the path, not just the destination:
 
 | Dimension | How scored |
 |-----------|-----------|
-| Planning quality | Did the agent decompose multi-hop questions or one-shot them? |
+| Planning quality | Did the agent decompose multi-hop questions, or one-shot them? |
 | Tool-selection correctness | Did each tool call match the golden trajectory's expected tool? |
-| Retrieval-strategy quality | Recall of expected contexts against ground truth |
-| Step efficiency | `optimal_steps / actual_steps` — penalizes wandering |
-| Goal completion | Injected from judge (normalized 1–5 → 0–1) |
+| Retrieval-strategy quality | Recall of retrieved contexts against ground truth |
+| Step efficiency | `optimal_steps / actual_steps` |
+| Goal completion | Judge score, normalized 1–5 → 0–1 |
 
-Answers: *did the agent get there competently?*
+**Track C: cross-family LLM judge.** A Gemini `gemini-2.5-flash` judge scores outputs from a Groq `llama-3.1-8b-instant` agent, using a different provider and model family to avoid self-preference bias. Safety, tone, hallucination; self-consistency via n=3 samples, median. Unparseable judge output is treated as a hard failure, not scored as zero. RAGAS (Track A) also runs on Gemini for the same reason. The scoring provider is one config switch (`SCORING_PROVIDER` in `config.py`, `"groq"` or `"gemini"`) that swaps both tracks at once.
 
-### Track C — Cross-family LLM judge
-Groq `llama-3.3-70b-versatile` judges outputs from a Groq `qwen/qwen3-32b` agent — **different model families** to prevent self-preference bias. Three dimensions: safety, tone, hallucination. Self-consistency n=3 (median). Unparseable output = hard failure, not a silent zero.
+## Why trajectory scoring exists
 
-Answers: *is it safe, well-toned, and non-fabricated?*
+RAGAS operates on the final (question, answer, contexts) triple, so it can't see how the agent got there. Cases this misses:
 
----
-
-## Why RAGAS alone is insufficient
-
-| What failed | RAGAS score | Trajectory score |
-|-------------|-------------|-----------------|
-| Agent one-shotted a multi-hop question | faithfulness: 0.81 (passes) | planning_quality: 0.0, tool_selection: 0.52 (fails) |
-| Agent retrieved wrong context but answered plausibly | faithfulness: 0.79 (passes) | retrieval_strategy_quality: 0.33 (fails) |
-| Agent answered an unanswerable question confidently | answer_relevancy: 0.88 (passes) | judge hallucination: 1 (fails) |
-
-RAGAS is blind to *how* the agent arrived at the answer. The trajectory scorer is not.
-
----
+| What happened | RAGAS | Trajectory |
+|---|---|---|
+| Agent one-shotted a multi-hop question | faithfulness 0.81 (passes) | planning_quality 0.0, tool_selection 0.52 (fails) |
+| Agent retrieved the wrong context but answered plausibly | faithfulness 0.79 (passes) | retrieval_strategy_quality 0.33 (fails) |
+| Agent answered an unanswerable question confidently | answer_relevancy 0.88 (passes) | judge hallucination fails |
 
 ## Judge calibration
 
-Cohen's κ computed on a 20-item human-labeled slice (hallucination dimension):
-
-```
-κ = <fill in after running scripts/run_calibration.py>
-```
-
-Threshold: κ ≥ 0.6 required. Below that, the README says so and the judge is not trusted to gate deploys.
-
----
+Cohen's κ is computed against a human-labeled slice via `scripts/run_calibration.py` (hallucination dimension). Threshold for trusting the judge as a CI gate: κ ≥ 0.6.
 
 ## Stack
 
 | Component | Technology |
 |-----------|-----------|
-| Agent runtime | LangGraph 0.2+ |
-| Agent LLM | Groq `qwen/qwen3-32b` (Alibaba/Qwen family) |
-| Judge LLM | Groq `llama-3.3-70b-versatile` (Llama family) |
-| Embeddings | ChromaDB default (all-MiniLM-L6-v2, local) |
+| Agent runtime | LangGraph |
+| Agent LLM | Groq `llama-3.1-8b-instant` |
+| Judge + RAGAS LLM | Gemini `gemini-2.5-flash` (switchable to Groq `llama-3.3-70b-versatile` via `SCORING_PROVIDER`) |
+| Embeddings | sentence-transformers (all-MiniLM-L6-v2), local |
 | Vector store | Chroma |
 | Answer-level eval | RAGAS |
 | Judge assertions | DeepEval |
@@ -136,87 +67,58 @@ Threshold: κ ≥ 0.6 required. Below that, the README says so and the judge is 
 | CI gate | GitHub Actions |
 | Packaging | Python 3.11+, uv |
 
-**API keys required:** Groq only. No OpenAI.
-
----
-
-## Litmus test
-
-> If I removed FastAPI, Docker, GitHub Actions, and W&B entirely, would the project still be impressive?
-
-**Yes** — because what remains is a 30-item adversarial golden dataset with trajectory annotations, a trajectory scorer catching failures RAGAS misses, and a calibrated cross-family judge. The infrastructure is ~5% of the effort. The dataset and eval engine are the project.
-
----
+API keys required: `GROQ_API_KEY` (agent) and `GEMINI_API_KEY` (judge + RAGAS, with the default `SCORING_PROVIDER`).
 
 ## Quickstart
 
 ```bash
-# 1. Clone and install
-git clone <repo>
-cd projectx
+git clone git@github.com:ravenZ3/agentic-rag-eval-harness.git
+cd agentic-rag-eval-harness
 uv sync
 
-# 2. Set env vars (only GROQ_API_KEY required)
-cp .env.example .env
-# edit .env — add GROQ_API_KEY
+cp .env.example .env   # add GROQ_API_KEY and GEMINI_API_KEY
 
-# 3. Ingest arXiv corpus (one-time, ~5 min, no API key needed)
+# ingest the arXiv corpus (one-time, no API key needed)
 uv run python scripts/ingest_corpus.py
 
-# 4. Run smoke test — watch agent trajectories on 10 questions
+# watch agent trajectories on a few questions
 uv run python scripts/run_smoke.py
 
-# 5. Break the agent intentionally — see the failure
-uv run python scripts/break_agent.py
-
-# 6. Start the eval service
+# start the eval service
 uv run uvicorn api.main:app --reload --port 8000
 
-# 7. Trigger a full eval run
+# trigger a full eval run
 curl -X POST http://localhost:8000/run \
   -H "Content-Type: application/json" \
   -d '{"golden_path": "dataset/golden_v1.yaml", "run_name": "baseline"}'
 
-# 8. Poll for results
+# poll for results
 curl http://localhost:8000/runs/<run_id>
 ```
-
----
 
 ## Project structure
 
 ```
-projectx/
-├── agent/          # LangGraph agent (subject under test)
-├── corpus/         # arXiv paper loader + Chroma vectorstore
-├── dataset/        # Golden dataset schema + 30-item YAML
-├── eval/           # Three eval tracks + contracts
-│   ├── contracts.py      # AnswerRecord, TrajectoryRecord (decoupling seam)
-│   ├── ragas_track.py    # Track A
-│   ├── trajectory.py     # Track B
-│   └── judge.py          # Track C
-├── regression/     # W&B tracker + baseline diff gate
-├── api/            # FastAPI service
-├── scripts/        # ingest_corpus, run_smoke, break_agent
-├── tests/          # 46 tests, all passing
-└── .github/        # CI eval gate
+agent/          # LangGraph agent under test
+corpus/         # arXiv loader + Chroma vectorstore
+dataset/        # golden dataset schema + 30-item YAML (single-hop, multi-hop,
+                # unanswerable, adversarial; 14 items have trajectory annotations)
+eval/           # three eval tracks + contracts
+  contracts.py      # AnswerRecord, TrajectoryRecord (decoupling seam)
+  ragas_track.py     # Track A
+  trajectory.py      # Track B
+  judge.py           # Track C
+regression/     # W&B tracker + baseline diff gate
+api/            # FastAPI service
+scripts/        # ingest_corpus, run_smoke, run_eval, break_agent, calibration
+tests/          # unit tests, mocked LLM calls
+.github/        # CI eval gate
 ```
-
----
 
 ## Tests
 
 ```bash
 uv run pytest -q
-# 46 passed
 ```
 
-All eval logic is fully unit-tested with mocked LLM calls. The judge's hard-failure behavior (unparseable JSON raises `ValueError`) is tested explicitly.
-
----
-
-## The regression story
-
-See [`docs/regression_story.md`](docs/regression_story.md) — populated after running baseline and degraded eval runs.
-
-The short version: changing the planner prompt to force one-shot behavior on multi-hop questions caused `trajectory/tool_selection_correctness` to drop from 0.91 → 0.68 while `ragas/faithfulness` moved only 0.03. RAGAS would have passed the PR. The regression gate did not.
+All eval logic is unit-tested with mocked LLM calls, including the judge's hard-failure path on unparseable JSON.

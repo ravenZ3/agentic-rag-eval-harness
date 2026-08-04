@@ -9,3 +9,6 @@ dist/
 wandb/
 .coverage
 htmlcov/
+writeups/
+docs/superpowers/
+scope.md
