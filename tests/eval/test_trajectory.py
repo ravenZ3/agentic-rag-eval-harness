@@ -269,3 +269,64 @@ def test_score_trajectory_goal_completion_normalized(raw, expected):
     record = TrajectoryRecord(question="Compare BERT and GPT.", steps=steps, final_answer="...")
     result = score_trajectory(record, golden, goal_completion_score=raw)
     assert result.goal_completion == pytest.approx(expected)
+
+
+# --- multi-tool scaffolding: keyword_search counts as retrieval too ---
+
+def test_tool_selection_treats_keyword_search_as_correct_match():
+    steps = [
+        TrajectoryStep("", "keyword_search", {}, "r", ""),
+        TrajectoryStep("", None, None, None, ""),
+    ]
+    golden = [
+        GoldenTrajectoryStep("retrieve BERT", "keyword_search"),
+        GoldenTrajectoryStep("synthesize", None),
+    ]
+    assert _score_tool_selection(steps, golden) == 1.0
+
+
+def test_planning_quality_counts_keyword_search_as_retrieval():
+    golden = _make_golden(category=Category.multi_hop, with_trajectory=False)
+    steps = [
+        TrajectoryStep("Decomposed into 2 sub-goals", None, None, None, ""),
+        TrajectoryStep("retrieve", "vector_search", {}, "a", ""),
+        TrajectoryStep("retrieve", "keyword_search", {}, "b", ""),
+    ]
+    record = TrajectoryRecord(question="Compare BERT and GPT.", steps=steps, final_answer="...")
+    assert _score_planning_quality(record, golden) == 1.0
+
+
+def test_tool_selection_treats_hybrid_search_as_correct_match():
+    steps = [
+        TrajectoryStep("", "hybrid_search", {}, "r", ""),
+        TrajectoryStep("", None, None, None, ""),
+    ]
+    golden = [
+        GoldenTrajectoryStep("retrieve ambiguous", "hybrid_search"),
+        GoldenTrajectoryStep("synthesize", None),
+    ]
+    assert _score_tool_selection(steps, golden) == 1.0
+
+
+def test_score_trajectory_mixed_tools_full():
+    """An agent that mixes vector_search and keyword_search across sub-goals
+    should score identically to an all-vector_search trajectory, given the
+    same golden expectations."""
+    golden = _make_golden(
+        category=Category.multi_hop,
+    )
+    golden.golden_trajectory = [
+        GoldenTrajectoryStep(goal="retrieve BERT", expected_tool="vector_search"),
+        GoldenTrajectoryStep(goal="retrieve GPT acronym", expected_tool="keyword_search"),
+        GoldenTrajectoryStep(goal="synthesize", expected_tool=None),
+    ]
+    steps = [
+        TrajectoryStep("Decomposed question into 2 sub-goals", None, None, None, ""),
+        TrajectoryStep("retrieve BERT", "vector_search", {}, "bert_passage", "got 4"),
+        TrajectoryStep("retrieve GPT acronym", "keyword_search", {}, "gpt_passage", "got 4"),
+        TrajectoryStep("synthesize", None, None, None, "answer"),
+    ]
+    record = TrajectoryRecord(question="Compare BERT and GPT.", steps=steps, final_answer="BERT is bidirectional.")
+    result = score_trajectory(record, golden, goal_completion_score=4.0)
+    assert result.tool_selection_correctness == 1.0
+    assert result.retrieval_strategy_quality == 1.0

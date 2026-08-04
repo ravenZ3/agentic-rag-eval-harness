@@ -35,6 +35,7 @@ dependencies = [
     "pypdf>=4.0",
     "requests>=2.31",
     "langchain-google-genai>=2.1.12",
+    "rank-bm25>=0.2.2",
 ]
 
 [dependency-groups]

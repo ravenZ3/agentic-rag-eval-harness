@@ -8,19 +8,31 @@ The core idea: answer-only eval misses failures that only show up in *how* the a
 
 ## Architecture
 
-```
-GitHub Action (PR gate)
-  → POST /run on the FastAPI service
-      → Eval Engine
-          Track A: RAGAS (faithfulness, answer relevancy, context precision/recall)
-          Track B: trajectory scorer (planning, tool selection, retrieval, efficiency)
-          Track C: Gemini judge (safety, tone, hallucination)
-      → Regression Tracker (W&B): diff against baseline, gate on threshold
-  → LangGraph agent under test: plan → retrieve → observe → (retrieve...) → synthesize
-      Groq llama-3.1-8b-instant, sentence-transformers embeddings, LangSmith tracing
-```
+<p align="center">
+  <img src="docs/images/eval-pipeline.svg" alt="Evaluation pipeline" width="500">
+</p>
 
 The eval engine only consumes `AnswerRecord` / `TrajectoryRecord` contracts (`eval/contracts.py`). It never imports `agent/`, so it could grade a different agent without changes.
+
+The agent under test (`agent/graph.py`, LangGraph), on Groq `llama-3.1-8b-instant` with sentence-transformers embeddings and LangSmith tracing:
+
+<p align="center">
+  <img src="docs/images/agent-graph.svg" alt="Agent graph" width="500">
+</p>
+
+See [Agent tools](#agent-tools) below for the retrieval loop's tool-selection and retry behavior.
+
+## Agent tools
+
+The agent has three retrieval tools and picks between them per sub-goal via LLM tool-calling (`agent/nodes.py`, `_llm_with_tools`), not a fixed call:
+
+- **`vector_search`** — dense semantic search (Chroma + sentence-transformers). Best for conceptual, paraphrased questions.
+- **`keyword_search`** — lexical BM25 search over the same corpus (`rank-bm25`). Best when the sub-goal names a specific model, method, or acronym that should match literally.
+- **`hybrid_search`** — both of the above, fused via Reciprocal Rank Fusion (`corpus/vectorstore.py:_reciprocal_rank_fusion`). Best when the sub-goal is ambiguous about whether semantic or exact-term matching will work better. RRF combines by rank, not raw score, since BM25 and cosine-similarity scores aren't on comparable scales.
+
+`eval/trajectory.py` scores against a `RETRIEVAL_TOOL_NAMES` set rather than a hardcoded tool name, so the trajectory scorer generalizes to any of the three (or a fourth, if added) without code changes.
+
+The golden dataset's `expected_tool` annotations are currently all `vector_search` — the scorer and agent support all three tools, but no golden item exercises `keyword_search` or `hybrid_search` yet, so tool-selection accuracy across them is unit-tested, not yet dataset-verified end to end.
 
 ## Three eval tracks
 
@@ -31,7 +43,7 @@ The eval engine only consumes `AnswerRecord` / `TrajectoryRecord` contracts (`ev
 | Dimension | How scored |
 |-----------|-----------|
 | Planning quality | Did the agent decompose multi-hop questions, or one-shot them? |
-| Tool-selection correctness | Did each tool call match the golden trajectory's expected tool? |
+| Tool-selection correctness | Did each tool call match the golden trajectory's expected tool (`vector_search` / `keyword_search` / `hybrid_search`)? |
 | Retrieval-strategy quality | Recall of retrieved contexts against ground truth |
 | Step efficiency | `optimal_steps / actual_steps` |
 | Goal completion | Judge score, normalized 1–5 → 0–1 |
@@ -61,6 +73,7 @@ Cohen's κ is computed against a human-labeled slice via `scripts/run_calibratio
 | Judge + RAGAS LLM | Gemini `gemini-2.5-flash` (switchable to Groq `llama-3.3-70b-versatile` via `SCORING_PROVIDER`) |
 | Embeddings | sentence-transformers (all-MiniLM-L6-v2), local |
 | Vector store | Chroma |
+| Lexical search | rank-bm25 |
 | Answer-level eval | RAGAS |
 | Judge assertions | DeepEval |
 | Tracing | LangSmith |

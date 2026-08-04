@@ -1,14 +1,28 @@
 import json
 import os
-import re
 import time
 from groq import RateLimitError
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
 from agent.state import AgentState, TrajectoryStep
-from config import AGENT_MODEL, AGENT_TEMPERATURE, RETRIEVAL_K
+from agent.tools import vector_search, keyword_search, hybrid_search, RETRIEVAL_TOOLS
+from config import AGENT_MODEL, AGENT_TEMPERATURE, RETRIEVAL_MAX_RETRIES
 
 _llm = ChatGroq(model=AGENT_MODEL, temperature=AGENT_TEMPERATURE)
+_llm_with_tools = _llm.bind_tools([vector_search, keyword_search, hybrid_search])
+
+_TOOL_SELECTION_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", (
+        "You retrieve information for a research sub-goal by calling exactly one tool. "
+        "Use vector_search for conceptual or paraphrased questions. Use keyword_search "
+        "when the sub-goal names a specific model, method, acronym, or exact term that "
+        "should be matched literally. Use hybrid_search when the sub-goal is ambiguous "
+        "or you're unsure whether semantic or exact-term matching will work better. "
+        "Always call exactly one tool. Never call a tool listed under 'Do not use' "
+        "below — it already failed for this sub-goal."
+    )),
+    ("human", "Sub-goal: {goal}\nDo not use: {excluded_tools}"),
+])
 
 _PLANNER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", (
@@ -22,7 +36,7 @@ _PLANNER_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "Question: {question}"),
 ])
 
-# Degraded prompt activated by BREAK_PLANNER=1 — forces one-shot behavior on multi-hop questions
+# Degraded prompt activated by BREAK_PLANNER=1 - forces one-shot behavior on multi-hop questions
 _DEGRADED_PLANNER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", (
         "Answer questions directly. Always return the original question as the only sub-goal. "
@@ -44,15 +58,10 @@ _SYNTHESIZER_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
-def _strip_thinking(text: str) -> str:
-    """Qwen3 prepends <think>...</think> blocks before actual output."""
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-
-
 def planner_node(state: AgentState) -> dict:
     prompt = _DEGRADED_PLANNER_PROMPT if os.getenv("BREAK_PLANNER") else _PLANNER_PROMPT
     response = _llm.invoke(prompt.format_messages(question=state["question"]))
-    content = _strip_thinking(response.content)
+    content = response.content
     try:
         sub_goals = json.loads(content)
         if not isinstance(sub_goals, list):
@@ -70,6 +79,8 @@ def planner_node(state: AgentState) -> dict:
     return {
         "sub_goals": sub_goals,
         "current_goal_idx": 0,
+        "goal_attempts": 0,
+        "tried_tools_for_goal": [],
         "contexts": [],
         "trajectory": [step],
         "step_count": 0,
@@ -77,21 +88,61 @@ def planner_node(state: AgentState) -> dict:
 
 
 def retriever_node(state: AgentState) -> dict:
-    from agent.tools import vector_search
     goal = state["sub_goals"][state["current_goal_idx"]]
-    results = vector_search.invoke({"query": goal})
+    tried = state["tried_tools_for_goal"]
 
+    excluded_tools = ", ".join(tried) if tried else "none"
+    response = _llm_with_tools.invoke(
+        _TOOL_SELECTION_PROMPT.format_messages(goal=goal, excluded_tools=excluded_tools)
+    )
+    if response.tool_calls:
+        call = response.tool_calls[0]
+        tool_name = call["name"]
+        tool_args = {"query": goal, **call["args"]}
+    else:
+        # Model didn't emit a tool call (e.g. malformed output) — fall back to
+        # the default retrieval tool rather than failing the whole trajectory.
+        tool_name, tool_args = "vector_search", {"query": goal}
+    tool_fn = RETRIEVAL_TOOLS.get(tool_name, vector_search)
+    results = tool_fn.invoke(tool_args)
+    is_weak = len(results) == 0
+
+    if is_weak and state["goal_attempts"] < RETRIEVAL_MAX_RETRIES:
+        step = TrajectoryStep(
+            thought=f"Retrieving for sub-goal: {goal}",
+            tool_called=tool_name,
+            tool_args=tool_args,
+            tool_result=str(results[:2]),
+            observation=(
+                f"Retrieved 0 passages via {tool_name}, retrying with a "
+                f"different tool (attempt {state['goal_attempts'] + 1}/{RETRIEVAL_MAX_RETRIES})"
+            ),
+        )
+        return {
+            "contexts": state["contexts"],
+            "trajectory": state["trajectory"] + [step],
+            "current_goal_idx": state["current_goal_idx"],
+            "goal_attempts": state["goal_attempts"] + 1,
+            "tried_tools_for_goal": tried + [tool_name],
+            "step_count": state["step_count"] + 1,
+        }
+
+    observation = f"Retrieved {len(results)} passages via {tool_name}"
+    if is_weak:
+        observation += f", giving up after {RETRIEVAL_MAX_RETRIES} attempts"
     step = TrajectoryStep(
         thought=f"Retrieving for sub-goal: {goal}",
-        tool_called="vector_search",
-        tool_args={"query": goal, "k": RETRIEVAL_K},
+        tool_called=tool_name,
+        tool_args=tool_args,
         tool_result=str(results[:2]),  # truncate for trace readability
-        observation=f"Retrieved {len(results)} passages",
+        observation=observation,
     )
     return {
         "contexts": state["contexts"] + results,
         "trajectory": state["trajectory"] + [step],
         "current_goal_idx": state["current_goal_idx"] + 1,
+        "goal_attempts": 0,
+        "tried_tools_for_goal": [],
         "step_count": state["step_count"] + 1,
     }
 
@@ -122,7 +173,7 @@ def synthesizer_node(state: AgentState) -> dict:
         question=state["question"],
         contexts=contexts_text,
     ))
-    answer = _strip_thinking(response.content)
+    answer = response.content
     step = TrajectoryStep(
         thought="Synthesizing final answer from all retrieved contexts",
         tool_called=None,

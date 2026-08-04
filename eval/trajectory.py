@@ -3,6 +3,12 @@ from typing import Optional
 from eval.contracts import TrajectoryRecord, TrajectoryScore
 from dataset.schema import GoldenItem
 
+# Kept in sync with agent.tools.RETRIEVAL_TOOLS by name (not imported directly:
+# the eval engine only ever consumes contracts, never agent/, so a new agent
+# under test can use different tool names without eval code changes as long
+# as this set is updated).
+RETRIEVAL_TOOL_NAMES = {"vector_search", "keyword_search", "hybrid_search"}
+
 
 def _score_tool_selection(
     steps: list,
@@ -59,11 +65,11 @@ def _score_planning_quality(record: TrajectoryRecord, golden: GoldenItem) -> Opt
         (s for s in record.steps if s.tool_called is None and "sub-goal" in s.thought.lower()),
         None,
     )
-    retrieval_steps = [s for s in record.steps if s.tool_called == "vector_search"]
+    retrieval_steps = [s for s in record.steps if s.tool_called in RETRIEVAL_TOOL_NAMES]
 
     if golden.golden_trajectory:
         expected_retrieval_count = sum(
-            1 for s in golden.golden_trajectory if s.expected_tool == "vector_search"
+            1 for s in golden.golden_trajectory if s.expected_tool in RETRIEVAL_TOOL_NAMES
         )
         return 1.0 if len(retrieval_steps) >= expected_retrieval_count else 0.0
 
@@ -82,14 +88,14 @@ def score_trajectory(
     """
     retrieved_contexts = [
         s.tool_result for s in record.steps
-        if s.tool_called == "vector_search" and s.tool_result
+        if s.tool_called in RETRIEVAL_TOOL_NAMES and s.tool_result
     ]
 
     golden_steps = golden.golden_trajectory or []
     tool_selection = _score_tool_selection(record.steps, golden_steps)
     retrieval_quality = _score_retrieval_strategy(retrieved_contexts, golden.contexts)
     optimal_steps = len(golden_steps) if golden_steps else None
-    actual_retrieval_steps = len([s for s in record.steps if s.tool_called == "vector_search"])
+    actual_retrieval_steps = len([s for s in record.steps if s.tool_called in RETRIEVAL_TOOL_NAMES])
     efficiency = _score_step_efficiency(actual_retrieval_steps, optimal_steps) if optimal_steps else None
     planning = _score_planning_quality(record, golden)
 

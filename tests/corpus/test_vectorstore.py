@@ -1,5 +1,10 @@
 from unittest.mock import patch, MagicMock
-from corpus.vectorstore import ingest_papers, similarity_search
+from corpus.vectorstore import (
+    ingest_papers,
+    similarity_search,
+    _reciprocal_rank_fusion,
+    hybrid_search,
+)
 
 
 def _mock_vs():
@@ -62,3 +67,33 @@ def test_similarity_search_empty_result():
     with patch("corpus.vectorstore.get_vectorstore", return_value=fake_vs):
         results = similarity_search("anything")
     assert results == []
+
+
+def test_rrf_fusion_boosts_docs_ranked_in_both_lists():
+    dense = ["a", "b", "c"]
+    sparse = ["b", "a", "d"]
+    fused = _reciprocal_rank_fusion(dense, sparse, k=4)
+    # "a" and "b" each appear near the top of both lists, so they should
+    # outrank "c"/"d", which only appear once.
+    assert fused[0] in ("a", "b")
+    assert fused[1] in ("a", "b")
+    assert set(fused[2:]) == {"c", "d"}
+
+
+def test_rrf_fusion_respects_k():
+    dense = ["a", "b", "c", "d"]
+    sparse = ["e", "f", "g", "h"]
+    fused = _reciprocal_rank_fusion(dense, sparse, k=3)
+    assert len(fused) == 3
+
+
+def test_rrf_fusion_single_list_preserves_order():
+    assert _reciprocal_rank_fusion(["a", "b", "c"], k=3) == ["a", "b", "c"]
+
+
+def test_hybrid_search_fuses_dense_and_sparse():
+    with patch("corpus.vectorstore.similarity_search", return_value=["a", "b"]), \
+         patch("corpus.vectorstore.keyword_search", return_value=["b", "c"]):
+        results = hybrid_search("query", k=3)
+    assert set(results) == {"a", "b", "c"}
+    assert results[0] == "b"  # ranked #1 or #2 in both lists

@@ -5,6 +5,7 @@ AGENT_MODEL = "llama-3.1-8b-instant"
 AGENT_TEMPERATURE = 0
 AGENT_MAX_STEPS = 6
 RETRIEVAL_K = 2          # chunks per sub-goal; keep low to stay within Groq TPM
+RETRIEVAL_MAX_RETRIES = 2  # retries with a different tool on a weak (empty) retrieval, per sub-goal
 
 # --- Scoring provider: "groq" or "gemini" ---
 # Switch here to change both RAGAS and judge without touching eval code.
